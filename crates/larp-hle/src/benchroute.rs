@@ -188,6 +188,12 @@ static SETUP_BEGAN: AtomicBool = AtomicBool::new(false);
 /// The route ended: the hook only passes calls on.
 static DONE: AtomicBool = AtomicBool::new(false);
 static LAST_FRAME: AtomicI64 = AtomicI64::new(-1);
+/// The elected script thread (0: none yet) and the frame it last called on,
+/// mirrored from [`Driver::chosen`] so that other script threads can leave
+/// [`tick`] before the lock while it is current. A thread not seen for
+/// [`LOST_FRAMES`] still goes the long way, where its loss is noticed.
+static CHOSEN: AtomicI64 = AtomicI64::new(0);
+static CHOSEN_SEEN: AtomicI64 = AtomicI64::new(0);
 static STATE: Mutex<Option<Driver>> = Mutex::new(None);
 /// Where the last fault caught by the guard was.
 static FAULT_AT: AtomicUsize = AtomicUsize::new(0);
@@ -459,8 +465,8 @@ fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
     Ok((r[0] & 0xff != 0).then_some(z))
 }
 
-fn set_invincible(e: Entity) -> Step<()> {
-    call(SET_ENTITY_INVINCIBLE, &[e.0[0], e.0[1], flag(true)]).map(drop)
+fn set_invincible(e: Entity, on: bool) -> Step<()> {
+    call(SET_ENTITY_INVINCIBLE, &[e.0[0], e.0[1], flag(on)]).map(drop)
 }
 
 fn freeze(e: Entity, on: bool) -> Step<()> {
@@ -894,7 +900,7 @@ impl Driver {
             Phase::Setup => {
                 fix_time_and_weather()?;
                 let me = player()?;
-                set_invincible(me)?;
+                set_invincible(me, true)?;
                 let (x, y) = CORNER;
                 // Held at the corner while the area streams in; the
                 // collision is asked for each frame until the ground is found.
@@ -956,7 +962,7 @@ impl Driver {
 /// The flight's start: `mover` made invincible, without collision and
 /// frozen in place; then moved each frame.
 fn start_flight(mover: Entity) -> Step<Flight> {
-    set_invincible(mover)?;
+    set_invincible(mover, true)?;
     call(
         SET_ENTITY_COLLISION,
         &[
@@ -1023,8 +1029,9 @@ fn int_result(n: Native) -> Step<i64> {
 }
 
 /// Once per game frame, in the elected script thread: one step of the
-/// route. Runs on every PLAYER_PED_ID call (two guarded queries a call
-/// before the same-frame early-out), so compare route runs with route runs,
+/// route. Runs on every PLAYER_PED_ID call: one guarded query when the
+/// frame was stepped already, two (and no lock) in another script thread
+/// while the elected one is current. Compare route runs with route runs,
 /// not with free roam.
 fn tick() {
     let frame = match int_result(GET_FRAME_COUNT) {
@@ -1039,11 +1046,22 @@ fn tick() {
         Ok(_) => return,
         Err(e) => return stop(&e),
     };
+    if another_thread_while_elected_current(
+        CHOSEN.load(Relaxed),
+        CHOSEN_SEEN.load(Relaxed),
+        thread,
+        frame,
+    ) {
+        return;
+    }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(driver) = state.as_mut() else {
         return;
     };
     let elected = driver.elected(frame, thread, SETUP_BEGAN.load(Relaxed));
+    let (id, seen) = driver.chosen.unwrap_or((0, 0));
+    CHOSEN_SEEN.store(seen, Relaxed);
+    CHOSEN.store(id, Relaxed);
     if driver.thread_lost {
         driver.phase = Phase::Stopped;
         drop(state);
@@ -1062,6 +1080,14 @@ fn tick() {
     }
 }
 
+/// Whether a call from `thread` at `frame` can leave before the lock: a
+/// thread is elected (`chosen`, not 0), this is another one, and the elected
+/// one called within [`LOST_FRAMES`] (last at `seen`), so nothing the lock
+/// guards would change.
+fn another_thread_while_elected_current(chosen: i64, seen: i64, thread: i64, frame: i64) -> bool {
+    chosen != 0 && thread != chosen && frame - seen < LOST_FRAMES
+}
+
 /// Ends the route after `e`, once.
 fn stop(e: &RouteError) {
     if !DONE.swap(true, Relaxed) {
@@ -1075,20 +1101,27 @@ fn stop(e: &RouteError) {
     }
 }
 
-/// Undoes the player's freeze and collision changes, ignoring errors: the
-/// route may already be in a bad state. The route's car is left as it is.
+/// Undoes the player's freeze, collision and invincibility and starts the
+/// clock again, ignoring errors: the route may already be in a bad state.
+/// The held weather and the wanted-level cap of 0 stay (no native checked
+/// here undoes them; the title's own value is not read), as does the
+/// route's car; the log line says so.
 fn release_player() {
-    let Ok(me) = player() else {
-        return;
-    };
-    if !me.valid() {
-        return;
+    let _ = call(PAUSE_CLOCK, &[flag(false), flag(false)]);
+    if let Ok(me) = player()
+        && me.valid()
+    {
+        let _ = call(
+            SET_ENTITY_COLLISION,
+            &[me.0[0], me.0[1], flag(true), flag(true), flag(true)],
+        );
+        let _ = freeze(me, false);
+        let _ = set_invincible(me, false);
     }
-    let _ = call(
-        SET_ENTITY_COLLISION,
-        &[me.0[0], me.0[1], flag(true), flag(true), flag(true)],
+    tracing::warn!(
+        "bench route: the player is released (collision, freeze, invincibility) and the clock runs again; \
+         the clear weather and the wanted-level cap of 0 stay until the game restarts: do not save"
     );
-    let _ = freeze(me, false);
 }
 
 /// Before PLAYER_PED_ID's handler: one step of the route, unless the route
@@ -1301,10 +1334,46 @@ mod tests {
     }
 
     #[test]
+    fn other_threads_leave_early_only_while_the_elected_one_is_current() {
+        // nobody elected yet: everyone takes the lock (the election counts them)
+        assert!(!another_thread_while_elected_current(0, 0, 8, 10));
+        // the elected thread itself always takes the lock
+        assert!(!another_thread_while_elected_current(7, 100, 7, 101));
+        // another thread while the elected one is current
+        assert!(another_thread_while_elected_current(7, 100, 8, 101));
+        assert!(another_thread_while_elected_current(
+            7,
+            100,
+            8,
+            100 + LOST_FRAMES - 1
+        ));
+        // the elected one went quiet: the long way, where its loss is noticed
+        assert!(!another_thread_while_elected_current(
+            7,
+            100,
+            8,
+            100 + LOST_FRAMES
+        ));
+    }
+
+    #[test]
     fn a_fault_in_a_guarded_call_is_caught() {
         unsafe extern "system" fn fault(_: usize, _: usize) -> u64 {
-            // SAFETY: deliberately unmapped; the guard is what is tested.
-            unsafe { std::ptr::read_volatile(1 as *const u64) }
+            // A native access violation at address 0 (never mapped), not a
+            // Rust read: debug builds check `read_volatile`'s alignment and
+            // panic before any access, which cannot unwind out of this
+            // `extern "system"` fn and aborts the test binary.
+            let value: u64;
+            // SAFETY: deliberately faults; the guard is what is tested.
+            unsafe {
+                std::arch::asm!(
+                    "mov {value}, qword ptr [{address}]",
+                    address = in(reg) 0usize,
+                    value = lateout(reg) value,
+                    options(nostack, readonly),
+                );
+            }
+            value
         }
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };

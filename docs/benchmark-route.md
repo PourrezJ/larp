@@ -47,8 +47,10 @@ every script frame, so a free-roam run is not the same measurement.
 
 ## If it stops
 
-`bench route: stopped: <why>` and the player is given back to the game (its
-freeze and collision undone). Causes seen or guarded against: the ground at
+`bench route: stopped: <why>` and the player is given back to the game: its
+freeze, collision and invincibility are undone and the clock runs again. The
+held clear weather and the wanted-level cap of 0 stay until the game restarts
+(the log line says so): do not save after a stopped run. Causes seen or guarded against: the ground at
 the corner not loading in 180 s, the script thread the route runs in ending,
 a fault inside one of the title's functions (caught; the route stops, the
 game goes on, but its state may be odd: restart before measuring again).
